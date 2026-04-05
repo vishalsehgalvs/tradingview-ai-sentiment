@@ -1,0 +1,353 @@
+// ============================================================
+//  TradingView AI Sentiment Indicator  –  Pine Script v5
+//  Version: 1.0.0
+//
+//  PURPOSE
+//  -------
+//  1. Compute a LOCAL "AI score" from technical indicators
+//     (moving averages, RSI, MACD, volume) and display a
+//     signal table directly on the chart.
+//  2. Define alertcondition() triggers that fire the backend
+//     webhook via TradingView's built-in alert system.
+//
+//  HOW IT WORKS
+//  ------------
+//  Pine Script v5 CANNOT make outbound HTTP calls.
+//  Instead, when an alert fires, TradingView sends the alert
+//  message text as the JSON body of a POST request to the
+//  Webhook URL you configure in the Alert dialog.
+//
+//  The alert message uses TradingView template variables
+//  ({{ticker}}, {{close}}, etc.) so the backend receives
+//  real bar data without any manual copy-paste.
+//
+//  SETUP
+//  -----
+//  1. Add this indicator to any chart in TradingView.
+//  2. In the indicator settings, set "Webhook Secret" to the
+//     same value as WEBHOOK_SECRET in your backend .env file.
+//  3. Create an Alert:
+//       - Condition  : this indicator → any alertcondition
+//       - Alert name : anything
+//       - Message    : leave blank (the script fills it)
+//       - Webhook URL: http(s)://YOUR_SERVER/webhook/tradingview
+//  4. Start your backend server and companion panel.
+//  5. When the alertcondition fires, the backend receives the
+//     JSON payload, calls Claude, and pushes to the panel.
+// ============================================================
+
+//@version=5
+indicator(
+     title        = "AI Sentiment Indicator",
+     shorttitle   = "AI·Sig",
+     overlay      = true,
+     max_bars_back = 500
+ )
+
+// ══════════════════════════════════════════════════════════════
+// INPUTS
+// ══════════════════════════════════════════════════════════════
+
+// --- Moving average lengths ---
+i_sma20Len   = input.int(20,  "SMA Length",         minval=1,   group="Moving Averages")
+i_ema50Len   = input.int(50,  "EMA 50 Length",      minval=1,   group="Moving Averages")
+i_ema200Len  = input.int(200, "EMA 200 Length",     minval=1,   group="Moving Averages")
+
+// --- RSI ---
+i_rsiLen     = input.int(14,  "RSI Length",         minval=2,   group="Oscillators")
+i_rsiOb     = input.int(70,  "RSI Overbought",     minval=50,  group="Oscillators")
+i_rsiOs     = input.int(30,  "RSI Oversold",       maxval=50,  group="Oscillators")
+
+// --- MACD ---
+i_macdFast   = input.int(12,  "MACD Fast",          minval=1,   group="MACD")
+i_macdSlow   = input.int(26,  "MACD Slow",          minval=1,   group="MACD")
+i_macdSig    = input.int(9,   "MACD Signal",        minval=1,   group="MACD")
+
+// --- Volume ---
+i_volLen     = input.int(20,  "Volume MA Length",   minval=1,   group="Volume")
+
+// --- Alerts ---
+i_secret     = input.string("YOUR_WEBHOOK_SECRET", "Webhook Secret",
+                 tooltip="Must match WEBHOOK_SECRET in your backend .env file",
+                 group="Webhook")
+
+i_alertOnBuy    = input.bool(true,  "Alert: Buy signals",       group="Webhook")
+i_alertOnSell   = input.bool(true,  "Alert: Sell signals",      group="Webhook")
+i_alertOnStrong = input.bool(true,  "Alert: Strong signals only", group="Webhook")
+
+// --- Display ---
+i_showTable  = input.bool(true,  "Show signal table",           group="Display")
+i_tablePos   = input.string("Top Right", "Table position",
+                 options=["Top Right","Top Left","Bottom Right","Bottom Left"],
+                 group="Display")
+
+// ══════════════════════════════════════════════════════════════
+// CALCULATIONS
+// ══════════════════════════════════════════════════════════════
+
+// Moving averages
+sma20  = ta.sma(close, i_sma20Len)
+ema50  = ta.ema(close, i_ema50Len)
+ema200 = ta.ema(close, i_ema200Len)
+
+// RSI
+rsiVal = ta.rsi(close, i_rsiLen)
+
+// MACD
+[macdLine, signalLine, histLine] = ta.macd(close, i_macdFast, i_macdSlow, i_macdSig)
+
+// Volume ratio vs. its moving average
+volMa    = ta.sma(volume, i_volLen)
+volRatio = volume / volMa
+
+// ── Trend scoring ──────────────────────────────────────────
+// Each factor contributes to a raw score in the range [-100, +100].
+// Positive = bullish bias, negative = bearish bias.
+
+// 1. Price vs moving averages (+10 each → max +30 / min -30)
+ma_score = 0
+ma_score += close > sma20  ?  10 : close < sma20  ? -10 : 0
+ma_score += close > ema50  ?  10 : close < ema50  ? -10 : 0
+ma_score += close > ema200 ?  10 : close < ema200 ? -10 : 0
+
+// 2. MA alignment: SMA20 > EMA50 > EMA200 = full bull trend (+20/-20)
+ma_align_bull = sma20 > ema50  and ema50  > ema200
+ma_align_bear = sma20 < ema50  and ema50  < ema200
+ma_align_score = ma_align_bull ? 20 : ma_align_bear ? -20 : 0
+
+// 3. RSI contribution (+/-20)
+rsi_score = rsiVal > 50 ?
+     math.min( (rsiVal - 50) / 50 * 20,  20) :
+     math.max(-(50 - rsiVal) / 50 * 20, -20)
+
+// Penalise extremes (overbought / oversold dampens signal quality)
+rsi_score := rsiVal >= i_rsiOb ? rsi_score * 0.5 : rsiVal <= i_rsiOs ? rsi_score * 0.5 : rsi_score
+
+// 4. MACD momentum (+/-20)
+macd_score = 0.0
+macd_score := macdLine > signalLine ? 10 : macdLine < signalLine ? -10 : 0.0
+macd_score += histLine > 0 and histLine > histLine[1] ?  10 :
+              histLine < 0 and histLine < histLine[1] ? -10 : 0
+
+// 5. Volume confirmation (+/-10)
+vol_score = 0.0
+vol_score := volRatio >= 1.5 ? (close > open ? 10 : close < open ? -10 : 0.0) : 0.0
+
+// ── Combine raw score ───────────────────────────────────────
+raw_score = ma_score + ma_align_score + rsi_score + macd_score + vol_score
+
+// Normalise to [-100, +100]
+raw_max    = 30 + 20 + 20 + 20 + 10  // = 100
+pine_score = math.round(math.max(-100, math.min(100, raw_score / raw_max * 100)))
+
+// ── Signal label ────────────────────────────────────────────
+pine_signal =
+     pine_score >=  60 ? "STRONG_BUY"  :
+     pine_score >=  20 ? "BUY"         :
+     pine_score <= -60 ? "STRONG_SELL" :
+     pine_score <= -20 ? "SELL"        :
+                         "NEUTRAL"
+
+// ══════════════════════════════════════════════════════════════
+// PLOT MOVING AVERAGES
+// ══════════════════════════════════════════════════════════════
+
+plot(sma20,  "SMA 20",    color=color.new(color.yellow, 0), linewidth=1)
+plot(ema50,  "EMA 50",    color=color.new(color.orange, 0), linewidth=2)
+plot(ema200, "EMA 200",   color=color.new(color.red,    0), linewidth=2)
+
+// ══════════════════════════════════════════════════════════════
+// SIGNAL TABLE
+// ══════════════════════════════════════════════════════════════
+
+// Map position string to table.position constant
+tablePos = switch i_tablePos
+    "Top Right"    => position.top_right
+    "Top Left"     => position.top_left
+    "Bottom Right" => position.bottom_right
+    "Bottom Left"  => position.bottom_left
+    => position.top_right
+
+// Signal colour helper
+signalColour(sig) =>
+    switch sig
+        "STRONG_BUY"  => color.new(#39d353, 0)
+        "BUY"         => color.new(#26a641, 0)
+        "NEUTRAL"     => color.new(#e3b341, 0)
+        "SELL"        => color.new(#f85149, 0)
+        "STRONG_SELL" => color.new(#da3633, 0)
+        => color.gray
+
+if i_showTable and barstate.islast
+    var tbl = table.new(tablePos, 2, 8,
+                 bgcolor      = color.new(#161b22, 10),
+                 border_color = color.new(#30363d, 0),
+                 border_width = 1,
+                 frame_color  = color.new(#30363d, 0),
+                 frame_width  = 1)
+
+    // Header
+    table.cell(tbl, 0, 0, "AI Sentiment",
+         text_color=color.new(color.white, 0),
+         text_size=size.normal,
+         bgcolor=color.new(#0d1117, 10),
+         text_halign=text.align_center)
+    table.cell(tbl, 1, 0, "",
+         bgcolor=color.new(#0d1117, 10))
+
+    // Score
+    table.cell(tbl, 0, 1, "Score",
+         text_color=color.new(#8b949e, 0), text_size=size.small)
+    table.cell(tbl, 1, 1, str.tostring(pine_score),
+         text_color=signalColour(pine_signal), text_size=size.normal)
+
+    // Signal
+    table.cell(tbl, 0, 2, "Signal",
+         text_color=color.new(#8b949e, 0), text_size=size.small)
+    table.cell(tbl, 1, 2, pine_signal,
+         text_color=signalColour(pine_signal), text_size=size.small)
+
+    // RSI
+    table.cell(tbl, 0, 3, "RSI",
+         text_color=color.new(#8b949e, 0), text_size=size.small)
+    table.cell(tbl, 1, 3, str.tostring(math.round(rsiVal, 2)),
+         text_color=rsiVal > i_rsiOb ? color.red : rsiVal < i_rsiOs ? color.green : color.new(#c9d1d9, 0),
+         text_size=size.small)
+
+    // MACD direction
+    macdDir = macdLine > signalLine ? "↑ Bull" : macdLine < signalLine ? "↓ Bear" : "Flat"
+    table.cell(tbl, 0, 4, "MACD",
+         text_color=color.new(#8b949e, 0), text_size=size.small)
+    table.cell(tbl, 1, 4, macdDir,
+         text_color=macdLine > signalLine ? color.green : color.red,
+         text_size=size.small)
+
+    // Volume
+    table.cell(tbl, 0, 5, "Vol Ratio",
+         text_color=color.new(#8b949e, 0), text_size=size.small)
+    table.cell(tbl, 1, 5, str.tostring(math.round(volRatio, 2)) + "×",
+         text_color=volRatio >= 1.5 ? color.new(#c9d1d9, 0) : color.new(#484f58, 0),
+         text_size=size.small)
+
+    // Trend
+    trendStr = ma_align_bull ? "Full Bull" : ma_align_bear ? "Full Bear" : "Mixed"
+    table.cell(tbl, 0, 6, "Trend",
+         text_color=color.new(#8b949e, 0), text_size=size.small)
+    table.cell(tbl, 1, 6, trendStr,
+         text_color=ma_align_bull ? color.green : ma_align_bear ? color.red : color.gray,
+         text_size=size.small)
+
+    // Close
+    table.cell(tbl, 0, 7, "Close",
+         text_color=color.new(#8b949e, 0), text_size=size.small)
+    table.cell(tbl, 1, 7, str.tostring(math.round(close, 5)),
+         text_color=color.new(#c9d1d9, 0), text_size=size.small)
+
+// ══════════════════════════════════════════════════════════════
+// SHAPE MARKERS ON CHART
+// ══════════════════════════════════════════════════════════════
+
+strongBuyBar  = pine_signal == "STRONG_BUY"
+buyBar        = pine_signal == "BUY"
+strongSellBar = pine_signal == "STRONG_SELL"
+sellBar       = pine_signal == "SELL"
+
+plotshape(strongBuyBar,  "Strong Buy",  shape.triangleup,   location.belowbar, color.new(#39d353, 0), size=size.small)
+plotshape(buyBar,        "Buy",         shape.triangleup,   location.belowbar, color.new(#26a641, 0), size=size.tiny)
+plotshape(strongSellBar, "Strong Sell", shape.triangledown, location.abovebar, color.new(#da3633, 0), size=size.small)
+plotshape(sellBar,       "Sell",        shape.triangledown, location.abovebar, color.new(#f85149, 0), size=size.tiny)
+
+// ══════════════════════════════════════════════════════════════
+// BACKGROUND COLOURING
+// ══════════════════════════════════════════════════════════════
+
+bgColor = ma_align_bull ? color.new(color.green, 95) :
+          ma_align_bear ? color.new(color.red,   95) :
+          na
+bgcolor(bgColor)
+
+// ══════════════════════════════════════════════════════════════
+// WEBHOOK ALERT MESSAGE BUILDER
+//
+// TradingView replaces {{...}} placeholders with real bar data
+// at the moment the alert fires. The backend receives this as
+// the JSON body of the POST request.
+//
+// NOTE: Pine Script string variables (pine_score, pine_signal)
+// are embedded via str.tostring() at runtime.
+// ══════════════════════════════════════════════════════════════
+
+// Build the JSON payload string dynamically on every bar
+// so the alertcondition has access to current indicator values.
+// TradingView fills {{ticker}}, {{exchange}}, etc. at fire time.
+alertMsg =
+    '{"secret":"' + i_secret + '",' +
+    '"ticker":"{{ticker}}",' +
+    '"exchange":"{{exchange}}",' +
+    '"interval":"{{interval}}",' +
+    '"time":"{{timenow}}",' +
+    '"open":{{open}},' +
+    '"high":{{high}},' +
+    '"low":{{low}},' +
+    '"close":{{close}},' +
+    '"volume":{{volume}},' +
+    '"pine_score":' + str.tostring(pine_score) + ',' +
+    '"pine_signal":"' + pine_signal + '",' +
+    '"rsi":' + str.tostring(math.round(rsiVal, 2)) + ',' +
+    '"macd":' + str.tostring(math.round(macdLine, 5)) + ',' +
+    '"sma20":' + str.tostring(math.round(sma20, 5)) + ',' +
+    '"ema50":' + str.tostring(math.round(ema50, 5)) + ',' +
+    '"ema200":' + str.tostring(math.round(ema200, 5)) + '}'
+
+// ══════════════════════════════════════════════════════════════
+// ALERT CONDITIONS
+// ══════════════════════════════════════════════════════════════
+//
+// Create four alert conditions. In the TradingView Alert dialog:
+//   1. Select one of these conditions from the dropdown.
+//   2. Set the Webhook URL to your backend endpoint.
+//   3. The "Message" field is pre-filled by the script.
+//
+// Use "Once Per Bar Close" frequency so alerts fire cleanly
+// at confirmed candle closes.
+// ══════════════════════════════════════════════════════════════
+
+// Strong Buy: score crosses above +60
+strongBuyCrossUp = ta.crossover(pine_score, 60)
+alertcondition(
+     i_alertOnBuy and i_alertOnStrong and strongBuyCrossUp,
+     title   = "AI Strong Buy Signal",
+     message = alertMsg
+ )
+
+// Buy: score crosses above +20
+buyCrossUp = ta.crossover(pine_score, 20)
+alertcondition(
+     i_alertOnBuy and not i_alertOnStrong and buyCrossUp,
+     title   = "AI Buy Signal",
+     message = alertMsg
+ )
+
+// Sell: score crosses below -20
+sellCrossDown = ta.crossunder(pine_score, -20)
+alertcondition(
+     i_alertOnSell and not i_alertOnStrong and sellCrossDown,
+     title   = "AI Sell Signal",
+     message = alertMsg
+ )
+
+// Strong Sell: score crosses below -60
+strongSellCrossDown = ta.crossunder(pine_score, -60)
+alertcondition(
+     i_alertOnSell and i_alertOnStrong and strongSellCrossDown,
+     title   = "AI Strong Sell Signal",
+     message = alertMsg
+ )
+
+// Any significant move (score leaves neutral band)
+anySignificant = ta.crossover(pine_score, 20) or ta.crossunder(pine_score, -20)
+alertcondition(
+     anySignificant,
+     title   = "AI Signal Change (Any)",
+     message = alertMsg
+ )
